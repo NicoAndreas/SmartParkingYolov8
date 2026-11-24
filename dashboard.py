@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -78,10 +79,30 @@ def release_held_camera() -> None:
         time.sleep(0.1)
 
 
+def _is_cloud_headless() -> bool:
+    """Mendeteksi lingkungan server Linux cloud tanpa perangkat kamera fisik."""
+    if sys.platform.startswith("linux"):
+        return not any(Path("/dev").glob("video*"))
+    return False
+
+
+CAMERA_SOURCES: dict[str, dict[str, Any]] = {
+    "Webcam Eksternal": {"type": "opencv", "index": 1},
+    "Kamera Bawaan Laptop": {"type": "opencv", "index": 0},
+    "Kamera Handphone / Virtual": {"type": "opencv", "index": 2},
+    "Kamera Browser / HP (Online)": {"type": "browser_cam", "index": None},
+    "Upload Foto / Video": {"type": "upload", "index": None},
+}
+
+
 def open_camera(camera_index: int, width: int = 1280, height: int = 720) -> cv2.VideoCapture:
-    """Membuka webcam WEB-01 dengan format MJPG agar FPS tetap lancar di DirectShow."""
+    """Membuka perangkat kamera lokal (otomatis DirectShow di Windows + fallback umum)."""
     release_held_camera()
-    cap = cv2.VideoCapture(int(camera_index), cv2.CAP_DSHOW)
+    backend = cv2.CAP_DSHOW if sys.platform.startswith("win") else cv2.CAP_ANY
+    cap = cv2.VideoCapture(int(camera_index), backend)
+    if not cap.isOpened() and backend != cv2.CAP_ANY:
+        cap.release()
+        cap = cv2.VideoCapture(int(camera_index), cv2.CAP_ANY)
     if cap.isOpened():
         cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(width))
@@ -90,6 +111,96 @@ def open_camera(camera_index: int, width: int = 1280, height: int = 720) -> cv2.
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         _get_camera_holder()["cap"] = cap
     return cap
+
+
+def _safe_save_roi_config(
+    config: dict[str, Any],
+    frame_size: tuple[int, int],
+) -> dict[str, Any]:
+    """Menyimpan konfigurasi ROI ke disk secara aman meski storage cloud terbatas."""
+    try:
+        return save_roi_config(config, ROI_CONFIG_PATH, frame_size=frame_size)
+    except OSError:
+        saved = dict(config)
+        saved["frame_size"] = [int(frame_size[0]), int(frame_size[1])]
+        return saved
+
+
+def _detect_frame_boxes(
+    frame: np.ndarray,
+    prepared_roi: dict[str, Any],
+    conf_threshold: float,
+    scan_block_zoom: bool,
+    block_key: str | None = None,
+    scan_all_blocks: bool = False,
+) -> tuple[Any, list[tuple[float, float, float, float, float]]]:
+    """Menjalankan inferensi penuh dan opsional pemindaian zoom blok ROI."""
+    results = model.predict(
+        source=frame,
+        conf=conf_threshold,
+        classes=[0],
+        verbose=False,
+    )
+    all_boxes = extract_yolo_boxes(results)
+
+    keys_to_scan: list[str] = []
+    if scan_block_zoom:
+        if scan_all_blocks:
+            keys_to_scan = list(BLOCKS.keys())
+        elif block_key is not None:
+            keys_to_scan = [block_key]
+
+    for b_key in keys_to_scan:
+        crop_info = prepared_roi.get("block_crops", {}).get(b_key)
+        if crop_info is None:
+            continue
+        cx1, cy1, cx2, cy2 = crop_info["crop_xyxy"]
+        crop_img = frame[cy1:cy2, cx1:cx2]
+        if crop_img.size <= 0:
+            continue
+        crop_res = model.predict(
+            source=crop_img,
+            conf=conf_threshold,
+            classes=[0],
+            imgsz=640,
+            verbose=False,
+        )
+        all_boxes.extend(
+            extract_yolo_boxes(
+                crop_res,
+                offset_xy=(cx1, cy1),
+                valid_xyxy=crop_info["valid_xyxy"],
+                max_wh=crop_info["max_wh"],
+            )
+        )
+
+    return results, merge_yolo_boxes_nms(all_boxes, iou_threshold=0.45)
+
+
+def _auto_calibrate_single_frame(
+    frame: np.ndarray,
+    roi_cfg: dict[str, Any],
+    fw: int,
+    fh: int,
+    allow_auto: bool,
+) -> dict[str, Any]:
+    """Menyesuaikan ROI untuk satu gambar (browser/upload) bila diperlukan."""
+    if allow_auto:
+        detected = auto_detect_board_corners(frame, roi_cfg.get("board_layout"))
+        if detected is not None:
+            new_cfg = generate_rois_from_outer_corners(detected, roi_cfg.get("board_layout"))
+            saved_cfg = _safe_save_roi_config(new_cfg, frame_size=(fw, fh))
+            st.session_state.roi_config = saved_cfg
+            st.session_state.pending_auto_detect = False
+            return new_cfg
+
+    if roi_cfg.get("calibrated") and roi_cfg.get("frame_size") and list(roi_cfg["frame_size"]) != [fw, fh]:
+        converted = convert_corners_between_aspects(
+            roi_cfg["outer_corners"], roi_cfg["frame_size"], (fw, fh)
+        )
+        return generate_rois_from_outer_corners(converted, roi_cfg.get("board_layout"))
+
+    return roi_cfg
 
 
 if not MODEL_PATH.exists():
@@ -106,62 +217,61 @@ model = load_model()
 st.markdown(
     _compact_html("""
 <style>
-    .stApp {
-        background-color: #f4f6f9;
-    }
-
     header[data-testid="stHeader"] {
         background-color: transparent;
     }
 
     [data-testid="stSidebar"] {
-        background-color: #ffffff;
-        border-right: 1px solid #e5e7eb;
+        border-right: 1px solid rgba(148, 163, 184, 0.16);
     }
 
     .brand {
-        font-size: 23px;
+        font-size: 22px;
         font-weight: 800;
-        color: #087f5b;
-        padding: 10px 0 20px 0;
+        color: #10b981;
+        padding: 6px 0 14px 0;
+        letter-spacing: -0.3px;
     }
 
     .main-title {
-        font-size: 27px;
+        font-size: 28px;
         font-weight: 800;
-        color: #202938;
-        margin-bottom: 3px;
+        color: var(--text-color);
+        margin-bottom: 4px;
+        letter-spacing: -0.4px;
     }
 
     .sub-title {
-        font-size: 13px;
-        color: #7b8494;
-        margin-bottom: 18px;
+        font-size: 13.5px;
+        color: var(--text-color);
+        opacity: 0.68;
+        margin-bottom: 20px;
     }
 
     .metrics-grid {
         display: grid;
         grid-template-columns: repeat(4, minmax(0, 1fr));
         gap: 14px;
-        margin-bottom: 18px;
+        margin-bottom: 20px;
     }
 
     .metric-card {
-        background: white;
+        background: var(--secondary-background-color);
         padding: 18px;
         border-radius: 12px;
-        border: 1px solid #e8ebef;
+        border: 1px solid rgba(148, 163, 184, 0.18);
         min-height: 112px;
     }
 
     .metric-label {
-        color: #7b8494;
+        color: var(--text-color);
+        opacity: 0.68;
         font-size: 13px;
         margin-bottom: 8px;
     }
 
     .metric-value {
-        color: #202938;
+        color: var(--text-color);
         font-size: 29px;
         font-weight: 800;
         line-height: 1.1;
@@ -175,13 +285,14 @@ st.markdown(
     .panel-title {
         font-size: 17px;
         font-weight: 750;
-        color: #202938;
+        color: var(--text-color);
         margin-bottom: 4px;
     }
 
     .panel-subtitle {
-        color: #8a93a1;
-        font-size: 12px;
+        color: var(--text-color);
+        opacity: 0.68;
+        font-size: 12.5px;
         margin-bottom: 14px;
     }
 
@@ -190,7 +301,8 @@ st.markdown(
         gap: 18px;
         flex-wrap: wrap;
         font-size: 12px;
-        color: #626d7c;
+        color: var(--text-color);
+        opacity: 0.8;
         margin-bottom: 14px;
     }
 
@@ -203,10 +315,10 @@ st.markdown(
     }
 
     .parking-area {
-        background: #1e293b;
+        background: #131a26;
         padding: 16px;
         border-radius: 12px;
-        border: 2px solid #cbd5e1;
+        border: 1px solid rgba(148, 163, 184, 0.25);
         margin-bottom: 18px;
     }
 
@@ -232,7 +344,7 @@ st.markdown(
 
     .parking-slot {
         min-height: 112px;
-        border: 2px solid #e2e8f0;
+        border: 1.5px solid rgba(148, 163, 184, 0.25);
         border-radius: 8px;
         display: flex;
         flex-direction: column;
@@ -245,15 +357,15 @@ st.markdown(
     }
 
     .parking-slot.empty {
-        background: #d1fae5;
-        color: #059669;
-        border-color: #6ee7b7;
+        background: rgba(16, 185, 129, 0.14);
+        color: #34d399;
+        border-color: rgba(52, 211, 153, 0.48);
     }
 
     .parking-slot.occupied {
-        background: #fee2e2;
-        color: #dc2626;
-        border-color: #fca5a5;
+        background: rgba(239, 68, 68, 0.16);
+        color: #fca5a5;
+        border-color: rgba(248, 113, 113, 0.50);
     }
 
     .car-icon {
@@ -274,16 +386,16 @@ st.markdown(
     .vertical-lane {
         grid-column: 2;
         grid-row: 1 / 4;
-        background: #334155;
-        border-left: 3px dashed #facc15;
-        border-right: 3px dashed #facc15;
+        background: #232c3d;
+        border-left: 2.5px dashed #eab308;
+        border-right: 2.5px dashed #eab308;
         border-radius: 4px;
         display: flex;
         flex-direction: column;
         justify-content: space-between;
         align-items: center;
         padding: 36px 0;
-        color: #e2e8f0;
+        color: #cbd5e1;
         font-size: 10px;
         font-weight: 700;
         letter-spacing: 1.5px;
@@ -298,14 +410,14 @@ st.markdown(
     .horizontal-lane {
         grid-column: 1 / 4;
         grid-row: 2;
-        background: #334155;
-        border-top: 3px dashed #facc15;
-        border-bottom: 3px dashed #facc15;
+        background: #232c3d;
+        border-top: 2.5px dashed #eab308;
+        border-bottom: 2.5px dashed #eab308;
         border-radius: 4px;
         display: flex;
         justify-content: center;
         align-items: center;
-        color: #e2e8f0;
+        color: #cbd5e1;
         font-size: 11px;
         font-weight: 700;
         letter-spacing: 2px;
@@ -320,23 +432,24 @@ st.markdown(
     }
 
     .summary-card {
-        background: white;
-        border: 1px solid #e8ebef;
+        background: var(--secondary-background-color);
+        border: 1px solid rgba(148, 163, 184, 0.18);
         border-radius: 12px;
         padding: 18px 20px;
+        color: var(--text-color);
     }
 
     .summary-title {
         font-size: 16px;
         font-weight: 700;
-        color: #202938;
+        color: var(--text-color);
         margin-bottom: 10px;
     }
 
     .progress-track {
         width: 100%;
         height: 11px;
-        background: #e5e7eb;
+        background: rgba(148, 163, 184, 0.22);
         border-radius: 999px;
         overflow: hidden;
         margin-bottom: 10px;
@@ -351,25 +464,27 @@ st.markdown(
     .outside-value {
         font-size: 36px;
         font-weight: 800;
-        color: #202938;
+        color: var(--text-color);
         line-height: 1.1;
         margin-bottom: 6px;
     }
 
     .outside-value.warning {
-        color: #d97706;
+        color: #fbbf24;
     }
 
     .summary-note {
-        color: #64748b;
+        color: var(--text-color);
+        opacity: 0.72;
         font-size: 12.5px;
         margin-top: 4px;
     }
 
     .status-pill {
         display: inline-block;
-        background: #d1fae5;
-        color: #047857;
+        background: rgba(16, 185, 129, 0.16);
+        color: #34d399;
+        border: 1px solid rgba(52, 211, 153, 0.35);
         border-radius: 20px;
         padding: 5px 11px;
         font-size: 11px;
@@ -377,12 +492,14 @@ st.markdown(
     }
 
     .status-pill.standby {
-        background: #e2e8f0;
-        color: #475569;
+        background: rgba(148, 163, 184, 0.14);
+        color: var(--text-color);
+        border: 1px solid rgba(148, 163, 184, 0.25);
     }
 
     .footer-note {
-        color: #929baa;
+        color: var(--text-color);
+        opacity: 0.55;
         font-size: 11px;
         text-align: center;
         padding: 20px 0;
@@ -474,41 +591,57 @@ if "temporal_smoother" not in st.session_state:
 if "smoother_stream_key" not in st.session_state:
     st.session_state.smoother_stream_key = None
 
+if "last_source_label" not in st.session_state:
+    st.session_state.last_source_label = None
+
 
 # ==========================================
 # 4. SIDEBAR KONFIGURASI
 # ==========================================
 
+IS_CLOUD_HEADLESS = _is_cloud_headless()
+
 with st.sidebar:
     st.markdown('<div class="brand">🚗 Smart Parking</div>', unsafe_allow_html=True)
 
-    st.markdown("### SYSTEM INFORMATION")
-    st.caption("Model: YOLOv8n (`best.pt`, class 0)")
-    st.caption("Camera: WEB-01 USB Webcam (Index 1)")
-    st.caption("Metode: ROI Poligon + Overlap Ratio")
+    source_options = list(CAMERA_SOURCES.keys())
+    default_source_idx = 3 if IS_CLOUD_HEADLESS else 0
+    cam_source_label = st.selectbox(
+        "Sumber Kamera",
+        options=source_options,
+        index=default_source_idx,
+        help="Pilih kamera yang digunakan: Webcam Eksternal, Kamera Bawaan Laptop, Kamera HP/Browser Online, atau Upload Foto/Video.",
+    )
+    if st.session_state.last_source_label != cam_source_label:
+        if st.session_state.camera_running:
+            st.session_state.camera_running = False
+            release_held_camera()
+        st.session_state.temporal_smoother.reset()
+        st.session_state.last_source_label = cam_source_label
 
-    camera_index = 1
+    source_info = CAMERA_SOURCES[cam_source_label]
+    source_type = source_info["type"]
+    camera_index = source_info["index"]
+
     res_choice_cur = st.session_state.get("cam_resolution_choice", "1280x720 (HD 16:9)")
     cam_width, cam_height = (1280, 720) if res_choice_cur.startswith("1280") else (640, 480)
-    stream_key = (camera_index, cam_width, cam_height)
+    stream_key = (cam_source_label, cam_width, cam_height)
     if st.session_state.smoother_stream_key != stream_key:
         st.session_state.temporal_smoother.reset()
         st.session_state.smoother_stream_key = stream_key
 
     st.divider()
 
-    st.markdown("### KALIBRASI AREA PARKIR (ROI)")
+    st.markdown("### AREA PARKIR")
     roi_cfg, has_res_profile = get_profile_for_resolution(
         st.session_state.roi_config, cam_width, cam_height
     )
     if has_res_profile:
-        st.success(f"ROI Terkalibrasi ({cam_width}x{cam_height})")
+        st.success(f"Area parkir siap ({cam_width}x{cam_height})")
     elif st.session_state.roi_config.get("calibrated"):
-        st.info(
-            f"Profil ROI {cam_width}x{cam_height} belum ada — akan menyesuaikan otomatis saat kamera aktif."
-        )
+        st.info("Menyesuaikan ukuran area parkir secara otomatis.")
     else:
-        st.warning("ROI belum dikalibrasi. Aktifkan Auto-Deteksi atau klik tombol di bawah.")
+        st.warning("Area parkir belum dikalibrasi.")
 
     if st.session_state.calib_feedback:
         kind, msg = st.session_state.calib_feedback
@@ -522,75 +655,91 @@ with st.sidebar:
         st.session_state.auto_detect_on_start = st.session_state.pop("pending_auto_detect")
 
     auto_detect_on_start = st.checkbox(
-        "⚡ Auto-Deteksi Kotak saat Start Camera",
+        "⚡ Auto-Deteksi Area saat Mulai",
         key="auto_detect_on_start",
-        help="Saat Start Camera ditekan, sistem otomatis mencari kotak batas luar karton dan memasang 16 ROI tanpa geser manual.",
+        help="Otomatis mengenali garis batas kotak parkir tanpa atur manual saat kamera dinyalakan.",
     )
 
     if st.session_state.camera_running:
-        st.info("Kamera sedang aktif — tekan **■ Stop Camera** untuk kalibrasi ulang.")
+        st.info("Pemantauan sedang berjalan — tekan **■ Stop** untuk kalibrasi ulang.")
 
     if st.button(
-        "⚡ Auto-Deteksi ROI (1 Klik)",
+        "⚡ Auto-Deteksi Area (1 Klik)",
         width="stretch",
         type="primary",
         disabled=st.session_state.camera_running,
-        help="Ambil 1 gambar webcam lalu pasang otomatis 16 ROI sesuai garis kotak karton.",
+        help="Deteksi otomatis batas luar papan parkir beserta ke-16 slotnya.",
     ):
-        snap_cap = open_camera(camera_index, cam_width, cam_height)
-        if snap_cap.isOpened():
-            detected = None
-            last_frame = None
-            for _ in range(5):
-                ok, frm = snap_cap.read()
-                if ok:
-                    last_frame = frm
-                    detected = auto_detect_board_corners(
-                        frm, st.session_state.roi_config.get("board_layout")
-                    )
-                    if detected is not None:
-                        break
-            release_held_camera()
-            if last_frame is not None:
-                st.session_state.calib_snapshot = last_frame
-            if detected is not None:
-                snap_h, snap_w = last_frame.shape[:2] if last_frame is not None else (cam_height, cam_width)
-                new_cfg = generate_rois_from_outer_corners(
-                    detected, roi_cfg.get("board_layout")
-                )
-                saved_cfg = save_roi_config(new_cfg, ROI_CONFIG_PATH, frame_size=(snap_w, snap_h))
-                st.session_state.roi_config = saved_cfg
-                st.session_state.pending_auto_detect = False
-                st.session_state.calib_feedback = (
-                    "success",
-                    f"Auto-deteksi berhasil ({snap_w}x{snap_h})! 16 ROI slot sudah terkunci.",
-                )
+        detected = None
+        last_frame = None
+        cam_open_failed = False
+
+        if source_type == "opencv" and camera_index is not None and not IS_CLOUD_HEADLESS:
+            snap_cap = open_camera(camera_index, cam_width, cam_height)
+            if snap_cap.isOpened():
+                for _ in range(5):
+                    ok, frm = snap_cap.read()
+                    if ok:
+                        last_frame = frm
+                        detected = auto_detect_board_corners(
+                            frm, st.session_state.roi_config.get("board_layout")
+                        )
+                        if detected is not None:
+                            break
+                release_held_camera()
             else:
-                st.session_state.calib_feedback = (
-                    "warning",
-                    "Garis kotak luar belum terbaca jelas. Coba nyalakan lampu merata atau pakai 'Kalibrasi Manual 4-Klik'.",
-                )
+                cam_open_failed = True
+        elif st.session_state.calib_snapshot is not None:
+            last_frame = st.session_state.calib_snapshot
+            detected = auto_detect_board_corners(
+                last_frame, st.session_state.roi_config.get("board_layout")
+            )
+        else:
+            cam_open_failed = True
+
+        if last_frame is not None:
+            st.session_state.calib_snapshot = last_frame
+
+        if cam_open_failed:
+            hint = (
+                "Ambil foto atau unggah gambar area parkir dulu."
+                if source_type != "opencv" or IS_CLOUD_HEADLESS
+                else f"Kamera '{cam_source_label}' belum terbaca. Coba pilih sumber kamera lain."
+            )
+            st.session_state.calib_feedback = ("warning", hint)
+        elif detected is not None:
+            snap_h, snap_w = last_frame.shape[:2] if last_frame is not None else (cam_height, cam_width)
+            new_cfg = generate_rois_from_outer_corners(
+                detected, roi_cfg.get("board_layout")
+            )
+            saved_cfg = _safe_save_roi_config(new_cfg, frame_size=(snap_w, snap_h))
+            st.session_state.roi_config = saved_cfg
+            st.session_state.pending_auto_detect = False
+            st.session_state.calib_feedback = (
+                "success",
+                "Kalibrasi otomatis area parkir berhasil disimpan.",
+            )
         else:
             st.session_state.calib_feedback = (
                 "warning",
-                f"WEB-01 (index {camera_index}) tidak berhasil dibuka!",
+                "Garis kotak parkir belum terbaca jelas. Pastikan pencahayaan merata.",
             )
         st.rerun()
 
     if st.button(
-        "🎯 Kalibrasi Manual 4-Klik (OpenCV)",
+        "🎯 Kalibrasi Manual 4-Klik",
         width="stretch",
-        disabled=st.session_state.camera_running,
-        help="Alternatif jika auto-deteksi gagal: cukup klik 4 sudut kotak terluar lalu tekan S.",
+        disabled=st.session_state.camera_running or IS_CLOUD_HEADLESS or source_type != "opencv",
+        help="Kalibrasi manual di desktop lokal dengan memilih 4 sudut batas terluar area parkir.",
     ):
         release_held_camera()
-        with st.spinner("Menunggu kalibrasi 4-klik pada jendela OpenCV (tekan S untuk simpan)..."):
+        with st.spinner("Menunggu kalibrasi 4-klik (tekan S untuk simpan)..."):
             proc = subprocess.run(
                 [
                     sys.executable,
                     str(CALIBRATE_SCRIPT),
                     "--camera",
-                    str(camera_index),
+                    str(camera_index if camera_index is not None else 1),
                     "--width",
                     str(cam_width),
                     "--height",
@@ -603,14 +752,14 @@ with st.sidebar:
             st.session_state.pending_auto_detect = False
             st.session_state.calib_feedback = (
                 "success",
-                "Kalibrasi manual 4-klik disimpan (Auto-Deteksi saat Start dimatikan agar tidak menimpa).",
+                "Kalibrasi manual 4-klik berhasil disimpan.",
             )
         st.rerun()
 
     if st.button(
         "🔄 Reset Status Deteksi",
         width="stretch",
-        help="Menghapus cache deteksi sementara agar pembacaan diulang dari awal.",
+        help="Menghapus status sementara agar pembacaan diulang dari nol.",
     ):
         st.session_state.temporal_smoother.reset()
         st.session_state.last_eval = _make_empty_eval_state()
@@ -624,7 +773,7 @@ with st.sidebar:
             options=["1280x720 (HD 16:9)", "640x480 (Cepat 4:3)"],
             index=0,
             key="cam_resolution_choice",
-            help="Jika webcam USB terasa berat di 720p, pilih 640x480 lalu kalibrasi ulang.",
+            help="Pilih 640x480 jika ingin pemrosesan video lebih ringan.",
         )
         conf_threshold = st.slider(
             "Confidence Threshold", min_value=0.10, max_value=0.90, value=0.25, step=0.05
@@ -633,22 +782,22 @@ with st.sidebar:
             "Overlap Ratio Threshold", min_value=0.10, max_value=0.80, value=0.35, step=0.05
         )
         detect_interval = st.slider(
-            "Interval Deteksi YOLO (tiap N frame)",
+            "Interval Deteksi (tiap N frame)",
             min_value=1,
             max_value=4,
             value=1,
             step=1,
-            help="Naikkan ke 2 atau 3 jika ingin video kamera lebih mulus di CPU.",
+            help="Naikkan ke 2 atau 3 jika video terasa berat.",
         )
         visual_lock_enabled = st.checkbox(
             "🔒 Kunci Visual Mobil Diam",
             value=True,
-            help="Menahan status mobil tetap stabil selama mobil secara visual belum berpindah.",
+            help="Menahan status mobil tetap stabil selama mobil belum berpindah.",
         )
         scan_block_zoom = st.checkbox(
-            "🔍 Scan Zoom per Blok ROI",
+            "🔍 Scan Zoom per Blok",
             value=True,
-            help="Memindai blok slot A1–B8 secara bergiliran pada resolusi fokus 640px agar mobil yang parkir berdempetan tetap terbaca.",
+            help="Memindai blok slot secara bergiliran agar mobil yang parkir berdempetan lebih mudah terbaca.",
         )
         anti_flicker_frames = st.slider(
             "Stabilitas Anti-Kedip (frame)",
@@ -656,12 +805,12 @@ with st.sidebar:
             max_value=15,
             value=5,
             step=1,
-            help="Menentukan berapa frame perubahan sebelum status dilepas.",
+            help="Menentukan toleransi perubahan antar-frame.",
         )
-        show_monitoring_roi = st.checkbox("Tampilkan ROI Area Pemantauan", value=True)
-        show_overlap_ratio = st.checkbox("Tampilkan Nilai Overlap Ratio", value=True)
+        show_monitoring_roi = st.checkbox("Tampilkan Area Pemantauan", value=True)
+        show_overlap_ratio = st.checkbox("Tampilkan Nilai Overlap", value=True)
         if st.button(
-            "🔄 Muat Ulang roi_config.json",
+            "🔄 Muat Ulang Konfigurasi",
             width="stretch",
             disabled=st.session_state.camera_running,
         ):
@@ -670,7 +819,6 @@ with st.sidebar:
 
     st.divider()
 
-    st.markdown("### STATUS")
     if st.session_state.camera_running:
         st.markdown(
             '<span class="status-pill">● Live Monitoring</span>',
@@ -779,7 +927,7 @@ def render_summary(placeholder: Any, data: dict[str, Any]) -> None:
 
 st.markdown('<div class="main-title">Parking Dashboard</div>', unsafe_allow_html=True)
 st.markdown(
-    '<div class="sub-title">Open-Space Parking Monitoring System (YOLOv8n + Polygon ROI)</div>',
+    '<div class="sub-title">Sistem Pemantauan Ketersediaan Slot Parkir Secara Real-Time</div>',
     unsafe_allow_html=True,
 )
 
@@ -787,7 +935,7 @@ metrics_placeholder = st.empty()
 
 st.markdown('<div class="panel-title">Parking Floor Plan</div>', unsafe_allow_html=True)
 st.markdown(
-    '<div class="panel-subtitle">Denah horizontal sesuai susunan blok pada papan prototipe</div>',
+    '<div class="panel-subtitle">Denah horizontal kondisi slot parkir secara langsung</div>',
     unsafe_allow_html=True,
 )
 st.markdown(
@@ -811,59 +959,371 @@ render_summary(summary_placeholder, st.session_state.last_eval)
 
 
 # ==========================================
-# 7. CAMERA MONITORING - LIVE OPENCV LOOP
+# 7. CAMERA MONITORING (LOKAL & ONLINE)
 # ==========================================
 
+def _run_stream_loop(
+    cap: cv2.VideoCapture,
+    initial_cfg: dict[str, Any],
+    initial_has_profile: bool,
+    cam_width: int,
+    cam_height: int,
+    is_video_file: bool = False,
+) -> None:
+    """Memproses stream OpenCV (kamera lokal maupun file video) dan memperbarui UI."""
+    roi_cfg = initial_cfg
+    last_ui_signature: tuple[Any, ...] | None = None
+    prepared_roi: dict[str, Any] | None = None
+    cached_eval: dict[str, Any] | None = None
+    smoother = st.session_state.temporal_smoother
+    smoother.hold_frames = max(1, int(anti_flicker_frames))
+    smoother.visual_lock = bool(visual_lock_enabled)
+    block_scan_keys = list(BLOCKS.keys())
+    block_scan_idx = 0
+    frame_count = 0
+    auto_locked = (not auto_detect_on_start) and initial_has_profile
+    auto_attempts = 0
+    auto_status_text = (
+        f"Area aktif ({cam_width}x{cam_height})"
+        if initial_has_profile
+        else "Menyesuaikan ukuran area..."
+    )
+    perf_window_start = time.perf_counter()
+    perf_window_frames = 0
+    infer_ms_acc = 0.0
+    infer_runs = 0
+
+    try:
+        while st.session_state.camera_running:
+            ret, frame = cap.read()
+            if not ret:
+                if not is_video_file:
+                    st.session_state.camera_error = (
+                        "Koneksi kamera terputus. Coba periksa kabel atau pilih sumber kamera lain."
+                    )
+                st.session_state.camera_running = False
+                break
+
+            fh, fw = frame.shape[:2]
+
+            if not auto_locked and auto_attempts < 15:
+                detected_corners = auto_detect_board_corners(
+                    frame, roi_cfg.get("board_layout")
+                )
+                auto_attempts += 1
+                if detected_corners is not None:
+                    new_cfg = generate_rois_from_outer_corners(
+                        detected_corners, roi_cfg.get("board_layout")
+                    )
+                    saved_cfg = _safe_save_roi_config(new_cfg, frame_size=(fw, fh))
+                    roi_cfg = new_cfg
+                    st.session_state.roi_config = saved_cfg
+                    st.session_state.pending_auto_detect = False
+                    prepared_roi = prepare_roi_geometry(roi_cfg, fw, fh)
+                    auto_locked = True
+                    auto_status_text = f"Auto-ROI ({fw}x{fh}): Aktif"
+                elif auto_attempts >= 15:
+                    if (
+                        roi_cfg.get("calibrated")
+                        and roi_cfg.get("frame_size")
+                        and list(roi_cfg["frame_size"]) != [fw, fh]
+                    ):
+                        converted = convert_corners_between_aspects(
+                            roi_cfg["outer_corners"], roi_cfg["frame_size"], (fw, fh)
+                        )
+                        roi_cfg = generate_rois_from_outer_corners(
+                            converted, roi_cfg.get("board_layout")
+                        )
+                        prepared_roi = prepare_roi_geometry(roi_cfg, fw, fh)
+                        auto_status_text = f"ROI menyesuaikan aspek ({fw}x{fh})"
+                    else:
+                        auto_status_text = "Memakai konfigurasi area tersimpan"
+
+            if prepared_roi is None or prepared_roi["frame_size"] != (fw, fh):
+                prepared_roi = prepare_roi_geometry(roi_cfg, fw, fh)
+
+            if cached_eval is None or frame_count % detect_interval == 0:
+                t_inf = time.perf_counter()
+                b_key = (
+                    block_scan_keys[block_scan_idx % len(block_scan_keys)]
+                    if (scan_block_zoom and block_scan_keys)
+                    else None
+                )
+                block_scan_idx += 1
+                results, merged_boxes = _detect_frame_boxes(
+                    frame=frame,
+                    prepared_roi=prepared_roi,
+                    conf_threshold=conf_threshold,
+                    scan_block_zoom=scan_block_zoom,
+                    block_key=b_key,
+                    scan_all_blocks=False,
+                )
+                infer_ms_acc += (time.perf_counter() - t_inf) * 1000.0
+                infer_runs += 1
+
+                raw_eval = evaluate_parking_frame(
+                    results=results,
+                    roi_config=roi_cfg,
+                    frame_width=fw,
+                    frame_height=fh,
+                    overlap_threshold=overlap_threshold,
+                    prepared_geometry=prepared_roi,
+                    premerged_boxes=merged_boxes,
+                )
+                cached_eval = smoother.update(raw_eval, fw, frame=frame)
+                st.session_state.last_eval = cached_eval
+
+            eval_result = cached_eval
+            frame_count += 1
+
+            output = draw_parking_overlay(
+                frame,
+                eval_result,
+                show_monitoring_roi=show_monitoring_roi,
+                show_overlap_ratio=show_overlap_ratio,
+            )
+            ok_jpg, jpg_buf = cv2.imencode(
+                ".jpg", output, [cv2.IMWRITE_JPEG_QUALITY, 75]
+            )
+            if ok_jpg:
+                video_placeholder.image(jpg_buf.tobytes(), width="stretch")
+
+            ui_signature = (
+                tuple(
+                    eval_result["slot_statuses"][name]["status"]
+                    for name in SLOT_NAMES
+                ),
+                eval_result["outside_cars"],
+                eval_result["cars_in_area"],
+            )
+            if ui_signature != last_ui_signature:
+                render_metrics(metrics_placeholder, eval_result)
+                render_floor_plan(floor_plan_placeholder, eval_result["slot_statuses"])
+                render_summary(summary_placeholder, eval_result)
+                last_ui_signature = ui_signature
+
+            perf_window_frames += 1
+            now = time.perf_counter()
+            elapsed_window = now - perf_window_start
+            if elapsed_window >= 0.5:
+                avg_fps = perf_window_frames / elapsed_window
+                avg_frame_ms = (elapsed_window / perf_window_frames) * 1000.0
+                avg_infer_ms = (infer_ms_acc / infer_runs) if infer_runs else 0.0
+                perf_placeholder.caption(
+                    f"Resolusi: {fw}x{fh} | FPS: {avg_fps:.1f} | "
+                    f"Latency: {avg_infer_ms:.1f} ms (Loop: {avg_frame_ms:.1f} ms) | "
+                    f"{auto_status_text}"
+                )
+                perf_window_start = now
+                perf_window_frames = 0
+                infer_ms_acc = 0.0
+                infer_runs = 0
+    finally:
+        holder = _get_camera_holder()
+        if holder.get("cap") is cap:
+            cap.release()
+            holder["cap"] = None
+        else:
+            cap.release()
+
+
+def _evaluate_and_render_single_image(frame: np.ndarray) -> None:
+    """Menjalankan deteksi penuh + 4 blok zoom pada satu gambar (kamera browser / upload)."""
+    fh, fw = frame.shape[:2]
+    st.session_state.calib_snapshot = frame.copy()
+    cur_cfg, has_prof = get_profile_for_resolution(st.session_state.roi_config, fw, fh)
+    eff_cfg = _auto_calibrate_single_frame(
+        frame=frame,
+        roi_cfg=cur_cfg,
+        fw=fw,
+        fh=fh,
+        allow_auto=bool(auto_detect_on_start or not has_prof),
+    )
+    prepared_roi = prepare_roi_geometry(eff_cfg, fw, fh)
+    t0 = time.perf_counter()
+    results, merged_boxes = _detect_frame_boxes(
+        frame=frame,
+        prepared_roi=prepared_roi,
+        conf_threshold=conf_threshold,
+        scan_block_zoom=scan_block_zoom,
+        scan_all_blocks=True,
+    )
+    inf_ms = (time.perf_counter() - t0) * 1000.0
+    eval_result = evaluate_parking_frame(
+        results=results,
+        roi_config=eff_cfg,
+        frame_width=fw,
+        frame_height=fh,
+        overlap_threshold=overlap_threshold,
+        prepared_geometry=prepared_roi,
+        premerged_boxes=merged_boxes,
+    )
+    st.session_state.last_eval = eval_result
+    render_metrics(metrics_placeholder, eval_result)
+    render_floor_plan(floor_plan_placeholder, eval_result["slot_statuses"])
+    render_summary(summary_placeholder, eval_result)
+
+    output = draw_parking_overlay(
+        frame,
+        eval_result,
+        show_monitoring_roi=show_monitoring_roi,
+        show_overlap_ratio=show_overlap_ratio,
+    )
+    ok_jpg, jpg_buf = cv2.imencode(".jpg", output, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    if ok_jpg:
+        video_placeholder.image(jpg_buf.tobytes(), width="stretch")
+    perf_placeholder.caption(f"Resolusi: {fw}x{fh} | Waktu proses: {inf_ms:.1f} ms")
+
+
 st.markdown("### Camera Monitoring")
-st.caption("Live video feed dari WEB-01 USB Webcam dengan overlay ROI & deteksi kendaraan")
+if source_type == "opencv":
+    st.caption(f"Pantauan kamera langsung melalui {cam_source_label}")
+elif source_type == "browser_cam":
+    st.caption("Kamera langsung dari browser atau handphone Anda")
+else:
+    st.caption("Deteksi area parkir menggunakan foto atau rekaman video")
 
 if st.session_state.get("camera_error"):
     st.error(st.session_state.pop("camera_error"))
 
-col_start, col_stop = st.columns(2)
+if source_type == "browser_cam":
+    browser_photo = st.camera_input(
+        "Arahkan kamera ke area parkir lalu tekan tombol ambil gambar",
+        key="browser_cam_input",
+    )
+    video_placeholder = st.empty()
+    perf_placeholder = st.empty()
+    if browser_photo is not None:
+        raw_bytes = np.frombuffer(browser_photo.getvalue(), dtype=np.uint8)
+        decoded = cv2.imdecode(raw_bytes, cv2.IMREAD_COLOR)
+        if decoded is not None:
+            _evaluate_and_render_single_image(decoded)
+        else:
+            st.error("Gagal membaca gambar dari kamera browser.")
 
-with col_start:
-    if st.button(
-        "▶ Start Camera",
-        width="stretch",
-        type="primary",
-        disabled=st.session_state.camera_running,
-    ):
-        st.session_state.temporal_smoother.reset()
-        st.session_state.camera_running = True
-        st.rerun()
+elif source_type == "upload":
+    uploaded_media = st.file_uploader(
+        "Unggah foto (JPG/PNG) atau video (MP4/AVI/MOV)",
+        type=["jpg", "jpeg", "png", "mp4", "avi", "mov"],
+    )
+    col_start, col_stop = st.columns(2)
+    is_video_upload = (
+        uploaded_media is not None
+        and Path(uploaded_media.name).suffix.lower() in {".mp4", ".avi", ".mov"}
+    )
+    if is_video_upload:
+        with col_start:
+            if st.button(
+                "▶ Putar Video",
+                width="stretch",
+                type="primary",
+                disabled=st.session_state.camera_running,
+            ):
+                st.session_state.temporal_smoother.reset()
+                st.session_state.camera_running = True
+                st.rerun()
+        with col_stop:
+            if st.button(
+                "■ Stop Video",
+                width="stretch",
+                disabled=not st.session_state.camera_running,
+            ):
+                st.session_state.camera_running = False
+                st.session_state.temporal_smoother.reset()
+                st.rerun()
 
-with col_stop:
-    if st.button(
-        "■ Stop Camera",
-        width="stretch",
-        disabled=not st.session_state.camera_running,
-    ):
-        st.session_state.camera_running = False
-        st.session_state.temporal_smoother.reset()
-        release_held_camera()
-        st.rerun()
+    video_placeholder = st.empty()
+    perf_placeholder = st.empty()
 
-video_placeholder = st.empty()
-perf_placeholder = st.empty()
+    if uploaded_media is not None:
+        ext = Path(uploaded_media.name).suffix.lower()
+        if ext in {".jpg", ".jpeg", ".png"}:
+            raw_bytes = np.frombuffer(uploaded_media.getvalue(), dtype=np.uint8)
+            decoded = cv2.imdecode(raw_bytes, cv2.IMREAD_COLOR)
+            if decoded is not None:
+                _evaluate_and_render_single_image(decoded)
+            else:
+                st.error("Format gambar tidak dapat dibaca.")
+        elif st.session_state.camera_running:
+            with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp_vid:
+                tmp_vid.write(uploaded_media.getvalue())
+                tmp_path = Path(tmp_vid.name)
+            try:
+                vid_cap = cv2.VideoCapture(str(tmp_path))
+                if vid_cap.isOpened():
+                    raw_loaded_cfg = load_roi_config(ROI_CONFIG_PATH)
+                    vid_cfg, vid_prof = get_profile_for_resolution(
+                        raw_loaded_cfg, cam_width, cam_height
+                    )
+                    _run_stream_loop(
+                        cap=vid_cap,
+                        initial_cfg=vid_cfg,
+                        initial_has_profile=vid_prof,
+                        cam_width=cam_width,
+                        cam_height=cam_height,
+                        is_video_file=True,
+                    )
+                else:
+                    st.error("File video tidak dapat dibuka.")
+                    st.session_state.camera_running = False
+            finally:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            if not st.session_state.camera_running:
+                st.rerun()
+
+else:
+    if IS_CLOUD_HEADLESS:
+        st.info(
+            "Kamera USB/bawaan laptop hanya dapat diakses saat dashboard dijalankan langsung di laptop. "
+            "Untuk penggunaan online lewat internet, pilih **Kamera Browser / HP (Online)** atau **Upload Foto / Video** pada menu **Sumber Kamera** di sidebar."
+        )
+
+    col_start, col_stop = st.columns(2)
+    with col_start:
+        if st.button(
+            "▶ Start Camera",
+            width="stretch",
+            type="primary",
+            disabled=st.session_state.camera_running or IS_CLOUD_HEADLESS,
+        ):
+            st.session_state.temporal_smoother.reset()
+            st.session_state.camera_running = True
+            st.rerun()
+
+    with col_stop:
+        if st.button(
+            "■ Stop Camera",
+            width="stretch",
+            disabled=not st.session_state.camera_running,
+        ):
+            st.session_state.camera_running = False
+            st.session_state.temporal_smoother.reset()
+            release_held_camera()
+            st.rerun()
+
+    video_placeholder = st.empty()
+    perf_placeholder = st.empty()
 
 if not st.session_state.camera_running:
-    with st.expander("🛠️ Preview & Penyesuaian Halus ROI (Opsional)", expanded=False):
+    with st.expander("🛠️ Penyesuaian Halus Area Parkir (Opsional)", expanded=False):
         st.caption(
-            "Opsional: Anda tidak perlu menggeser slider ini saat demo jika Auto-Deteksi / 4-Klik sudah pas. "
-            "Slider di bawah hanya untuk cek preview atau penyesuaian halus jika diperlukan."
+            "Gunakan panel ini hanya jika ingin mengecek preview atau menggeser garis area secara manual."
         )
-        if st.button("📸 Ambil Snapshot Webcam WEB-01"):
-            snap_cap = open_camera(camera_index, cam_width, cam_height)
-            if snap_cap.isOpened():
-                ok, snap_frame = snap_cap.read()
-                release_held_camera()
-                if ok:
-                    st.session_state.calib_snapshot = snap_frame
+        if source_type == "opencv" and camera_index is not None and not IS_CLOUD_HEADLESS:
+            if st.button("📸 Ambil Snapshot Kamera"):
+                snap_cap = open_camera(camera_index, cam_width, cam_height)
+                if snap_cap.isOpened():
+                    ok, snap_frame = snap_cap.read()
+                    release_held_camera()
+                    if ok:
+                        st.session_state.calib_snapshot = snap_frame
+                    else:
+                        st.error("Gagal mengambil gambar dari kamera.")
                 else:
-                    st.error("Gagal mengambil snapshot dari webcam.")
-            else:
-                st.error(f"WEB-01 (index {camera_index}) tidak berhasil dibuka!")
+                    st.error(f"Kamera '{cam_source_label}' belum dapat dibuka.")
 
         cfg = roi_cfg
         corners = cfg.get("outer_corners", DEFAULT_OUTER_CORNERS)
@@ -916,36 +1376,37 @@ if not st.session_state.camera_running:
             )
             st.image(
                 cv2.cvtColor(preview_img, cv2.COLOR_BGR2RGB),
-                caption="Preview ROI pada Snapshot WEB-01",
+                caption="Preview Area Parkir pada Snapshot",
                 width="stretch",
             )
         else:
             blank = np.zeros((360, 640, 3), dtype=np.uint8)
-            blank[:] = (30, 35, 44)
+            blank[:] = (22, 28, 38)
             dummy_eval = evaluate_parking_frame(None, preview_cfg, 640, 360, overlap_threshold)
             preview_img = draw_parking_overlay(
                 blank, dummy_eval, show_monitoring_roi=True, show_overlap_ratio=False
             )
             st.image(
                 cv2.cvtColor(preview_img, cv2.COLOR_BGR2RGB),
-                caption="Skema Preview ROI (klik 'Ambil Snapshot Webcam' untuk melihat di gambar asli)",
+                caption="Skema Preview Area Parkir",
                 width="stretch",
             )
 
-        if st.button("💾 Simpan Konfigurasi ROI", type="primary"):
-            saved_cfg = save_roi_config(
-                preview_cfg, ROI_CONFIG_PATH, frame_size=(cam_width, cam_height)
-            )
+        if st.button("💾 Simpan Pengaturan Area", type="primary"):
+            saved_cfg = _safe_save_roi_config(preview_cfg, frame_size=(cam_width, cam_height))
             st.session_state.roi_config = saved_cfg
             st.session_state.pending_auto_detect = False
-            st.success(f"Konfigurasi ROI ({cam_width}x{cam_height}) berhasil disimpan!")
+            st.success("Pengaturan area parkir berhasil disimpan.")
             st.rerun()
 
-if st.session_state.camera_running:
+if st.session_state.camera_running and source_type == "opencv" and camera_index is not None:
     cap = open_camera(camera_index, cam_width, cam_height)
 
     if not cap.isOpened():
-        st.session_state.camera_error = f"WEB-01 (index {camera_index}) tidak berhasil dibuka!"
+        st.session_state.camera_error = (
+            f"Kamera '{cam_source_label}' tidak dapat diakses. Pastikan perangkat terhubung, "
+            "atau pilih sumber kamera lain (mis. Kamera Bawaan Laptop / Kamera Browser / HP Online)."
+        )
         st.session_state.camera_running = False
         st.rerun()
     else:
@@ -954,178 +1415,14 @@ if st.session_state.camera_running:
             raw_loaded_cfg, cam_width, cam_height
         )
         st.session_state.roi_config = raw_loaded_cfg
-        last_ui_signature: tuple[Any, ...] | None = None
-        prepared_roi: dict[str, Any] | None = None
-        cached_eval: dict[str, Any] | None = None
-        smoother = st.session_state.temporal_smoother
-        smoother.hold_frames = max(1, int(anti_flicker_frames))
-        smoother.visual_lock = bool(visual_lock_enabled)
-        block_scan_keys = list(BLOCKS.keys())
-        block_scan_idx = 0
-        frame_count = 0
-        # Jika resolusi berubah dan belum punya profil tersimpan, otomatis cari ulang ROI!
-        auto_locked = (not auto_detect_on_start) and has_res_profile
-        auto_attempts = 0
-        auto_status_text = (
-            f"ROI: Tersimpan ({cam_width}x{cam_height})"
-            if has_res_profile
-            else "ROI: Menyesuaikan resolusi..."
+        _run_stream_loop(
+            cap=cap,
+            initial_cfg=roi_cfg,
+            initial_has_profile=has_res_profile,
+            cam_width=cam_width,
+            cam_height=cam_height,
+            is_video_file=False,
         )
-        perf_window_start = time.perf_counter()
-        perf_window_frames = 0
-        infer_ms_acc = 0.0
-        infer_runs = 0
-
-        try:
-            while st.session_state.camera_running:
-                t_start = time.perf_counter()
-                ret, frame = cap.read()
-
-                if not ret:
-                    st.session_state.camera_error = "Gagal mengambil gambar dari webcam."
-                    st.session_state.camera_running = False
-                    break
-
-                fh, fw = frame.shape[:2]
-
-                # Jika Auto-Deteksi aktif atau resolusi belum punya profil, deteksi otomatis.
-                if not auto_locked and auto_attempts < 15:
-                    detected_corners = auto_detect_board_corners(
-                        frame, roi_cfg.get("board_layout")
-                    )
-                    auto_attempts += 1
-                    if detected_corners is not None:
-                        new_cfg = generate_rois_from_outer_corners(
-                            detected_corners, roi_cfg.get("board_layout")
-                        )
-                        saved_cfg = save_roi_config(
-                            new_cfg, ROI_CONFIG_PATH, frame_size=(fw, fh)
-                        )
-                        roi_cfg = new_cfg
-                        st.session_state.roi_config = saved_cfg
-                        st.session_state.pending_auto_detect = False
-                        prepared_roi = prepare_roi_geometry(roi_cfg, fw, fh)
-                        auto_locked = True
-                        auto_status_text = f"Auto-ROI ({fw}x{fh}): Terkunci otomatis"
-                    elif auto_attempts >= 15:
-                        if roi_cfg.get("calibrated") and roi_cfg.get("frame_size") and list(roi_cfg["frame_size"]) != [fw, fh]:
-                            converted = convert_corners_between_aspects(
-                                roi_cfg["outer_corners"], roi_cfg["frame_size"], (fw, fh)
-                            )
-                            roi_cfg = generate_rois_from_outer_corners(
-                                converted, roi_cfg.get("board_layout")
-                            )
-                            prepared_roi = prepare_roi_geometry(roi_cfg, fw, fh)
-                            auto_status_text = f"ROI disesuaikan dari rasio sebelumnya ({fw}x{fh})"
-                        else:
-                            auto_status_text = "Auto-ROI tidak terbaca, pakai roi_config.json"
-
-                if prepared_roi is None or prepared_roi["frame_size"] != (fw, fh):
-                    prepared_roi = prepare_roi_geometry(roi_cfg, fw, fh)
-
-                if cached_eval is None or frame_count % detect_interval == 0:
-                    t_inf = time.perf_counter()
-                    results = model.predict(
-                        source=frame,
-                        conf=conf_threshold,
-                        classes=[0],
-                        verbose=False,
-                    )
-                    all_boxes = extract_yolo_boxes(results)
-
-                    if scan_block_zoom and block_scan_keys:
-                        b_key = block_scan_keys[block_scan_idx % len(block_scan_keys)]
-                        block_scan_idx += 1
-                        crop_info = prepared_roi.get("block_crops", {}).get(b_key)
-                        if crop_info is not None:
-                            cx1, cy1, cx2, cy2 = crop_info["crop_xyxy"]
-                            crop_img = frame[cy1:cy2, cx1:cx2]
-                            if crop_img.size > 0:
-                                crop_res = model.predict(
-                                    source=crop_img,
-                                    conf=conf_threshold,
-                                    classes=[0],
-                                    imgsz=640,
-                                    verbose=False,
-                                )
-                                all_boxes.extend(
-                                    extract_yolo_boxes(
-                                        crop_res,
-                                        offset_xy=(cx1, cy1),
-                                        valid_xyxy=crop_info["valid_xyxy"],
-                                        max_wh=crop_info["max_wh"],
-                                    )
-                                )
-
-                    merged_boxes = merge_yolo_boxes_nms(all_boxes, iou_threshold=0.45)
-                    infer_ms_acc += (time.perf_counter() - t_inf) * 1000.0
-                    infer_runs += 1
-
-                    raw_eval = evaluate_parking_frame(
-                        results=results,
-                        roi_config=roi_cfg,
-                        frame_width=fw,
-                        frame_height=fh,
-                        overlap_threshold=overlap_threshold,
-                        prepared_geometry=prepared_roi,
-                        premerged_boxes=merged_boxes,
-                    )
-                    cached_eval = smoother.update(raw_eval, fw, frame=frame)
-                    st.session_state.last_eval = cached_eval
-
-                eval_result = cached_eval
-                frame_count += 1
-
-                output = draw_parking_overlay(
-                    frame,
-                    eval_result,
-                    show_monitoring_roi=show_monitoring_roi,
-                    show_overlap_ratio=show_overlap_ratio,
-                )
-                # Kirim JPEG terkompresi (jauh lebih ringan daripada PNG raw via WebSocket).
-                ok_jpg, jpg_buf = cv2.imencode(
-                    ".jpg", output, [cv2.IMWRITE_JPEG_QUALITY, 75]
-                )
-                if ok_jpg:
-                    video_placeholder.image(jpg_buf.tobytes(), width="stretch")
-
-                # Perbarui metrik & denah hanya saat status berubah agar tidak berkedip.
-                ui_signature = (
-                    tuple(
-                        eval_result["slot_statuses"][name]["status"]
-                        for name in SLOT_NAMES
-                    ),
-                    eval_result["outside_cars"],
-                    eval_result["cars_in_area"],
-                )
-                if ui_signature != last_ui_signature:
-                    render_metrics(metrics_placeholder, eval_result)
-                    render_floor_plan(floor_plan_placeholder, eval_result["slot_statuses"])
-                    render_summary(summary_placeholder, eval_result)
-                    last_ui_signature = ui_signature
-
-                perf_window_frames += 1
-                now = time.perf_counter()
-                elapsed_window = now - perf_window_start
-                if elapsed_window >= 0.5:
-                    avg_fps = perf_window_frames / elapsed_window
-                    avg_frame_ms = (elapsed_window / perf_window_frames) * 1000.0
-                    avg_infer_ms = (infer_ms_acc / infer_runs) if infer_runs else 0.0
-                    perf_placeholder.caption(
-                        f"Resolusi: {fw}x{fh} | FPS: {avg_fps:.1f} | "
-                        f"Total Latency: {avg_frame_ms:.1f} ms (YOLO: {avg_infer_ms:.1f} ms) | "
-                        f"{auto_status_text}"
-                    )
-                    perf_window_start = now
-                    perf_window_frames = 0
-                    infer_ms_acc = 0.0
-                    infer_runs = 0
-        finally:
-            holder = _get_camera_holder()
-            if holder.get("cap") is cap:
-                cap.release()
-                holder["cap"] = None
-
         if not st.session_state.camera_running:
             st.rerun()
 
@@ -1135,6 +1432,6 @@ if st.session_state.camera_running:
 # ==========================================
 
 st.markdown(
-    '<div class="footer-note">Smart Parking Monitoring System | YOLOv8n + Polygon ROI</div>',
+    '<div class="footer-note">Smart Parking Monitoring System</div>',
     unsafe_allow_html=True,
 )

@@ -16,8 +16,6 @@ from ultralytics import YOLO
 
 from roi_utils import (
     BLOCKS,
-    DEFAULT_BOARD_LAYOUT,
-    DEFAULT_OUTER_CORNERS,
     ROI_CONFIG_PATH,
     SLOT_NAMES,
     ParkingTemporalSmoother,
@@ -76,7 +74,7 @@ def release_held_camera() -> None:
         except Exception:
             pass
         holder["cap"] = None
-        time.sleep(0.1)
+        time.sleep(0.25)
 
 
 def _is_cloud_headless() -> bool:
@@ -96,21 +94,30 @@ CAMERA_SOURCES: dict[str, dict[str, Any]] = {
 
 
 def open_camera(camera_index: int, width: int = 1280, height: int = 720) -> cv2.VideoCapture:
-    """Membuka perangkat kamera lokal (otomatis DirectShow di Windows + fallback umum)."""
+    """Membuka perangkat kamera lokal (otomatis DirectShow/CAP_ANY dengan retry aman)."""
     release_held_camera()
-    backend = cv2.CAP_DSHOW if sys.platform.startswith("win") else cv2.CAP_ANY
-    cap = cv2.VideoCapture(int(camera_index), backend)
-    if not cap.isOpened() and backend != cv2.CAP_ANY:
-        cap.release()
-        cap = cv2.VideoCapture(int(camera_index), cv2.CAP_ANY)
-    if cap.isOpened():
-        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(width))
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
-        cap.set(cv2.CAP_PROP_FPS, 30)
-        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        _get_camera_holder()["cap"] = cap
-    return cap
+    backends = (
+        [cv2.CAP_DSHOW, cv2.CAP_ANY]
+        if sys.platform.startswith("win")
+        else [cv2.CAP_ANY]
+    )
+    last_cap = cv2.VideoCapture()
+    for attempt in range(2):
+        for backend in backends:
+            cap = cv2.VideoCapture(int(camera_index), backend)
+            if cap.isOpened():
+                cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(width))
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
+                cap.set(cv2.CAP_PROP_FPS, 30)
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                _get_camera_holder()["cap"] = cap
+                return cap
+            cap.release()
+            last_cap = cap
+        if attempt == 0:
+            time.sleep(0.3)
+    return last_cap
 
 
 def _safe_save_roi_config(
@@ -733,7 +740,8 @@ with st.sidebar:
         help="Kalibrasi manual di desktop lokal dengan memilih 4 sudut batas terluar area parkir.",
     ):
         release_held_camera()
-        with st.spinner("Menunggu kalibrasi 4-klik (tekan S untuk simpan)..."):
+        time.sleep(0.2)
+        with st.spinner("Menunggu kalibrasi 4-klik (tekan S untuk simpan, Q untuk batal)..."):
             proc = subprocess.run(
                 [
                     sys.executable,
@@ -745,6 +753,8 @@ with st.sidebar:
                     "--height",
                     str(cam_height),
                 ],
+                capture_output=True,
+                text=True,
                 check=False,
             )
         st.session_state.roi_config = load_roi_config(ROI_CONFIG_PATH)
@@ -754,6 +764,12 @@ with st.sidebar:
                 "success",
                 "Kalibrasi manual 4-klik berhasil disimpan.",
             )
+        else:
+            raw_msg = (proc.stderr or proc.stdout or "").strip().splitlines()
+            detail = raw_msg[-1] if raw_msg else (
+                f"Gagal membuka kalibrasi kamera '{cam_source_label}'. Pastikan kamera tidak sedang dipakai aplikasi/tab browser lain."
+            )
+            st.session_state.calib_feedback = ("warning", detail)
         st.rerun()
 
     if st.button(
@@ -1306,98 +1322,6 @@ else:
 
     video_placeholder = st.empty()
     perf_placeholder = st.empty()
-
-if not st.session_state.camera_running:
-    with st.expander("🛠️ Penyesuaian Halus Area Parkir (Opsional)", expanded=False):
-        st.caption(
-            "Gunakan panel ini hanya jika ingin mengecek preview atau menggeser garis area secara manual."
-        )
-        if source_type == "opencv" and camera_index is not None and not IS_CLOUD_HEADLESS:
-            if st.button("📸 Ambil Snapshot Kamera"):
-                snap_cap = open_camera(camera_index, cam_width, cam_height)
-                if snap_cap.isOpened():
-                    ok, snap_frame = snap_cap.read()
-                    release_held_camera()
-                    if ok:
-                        st.session_state.calib_snapshot = snap_frame
-                    else:
-                        st.error("Gagal mengambil gambar dari kamera.")
-                else:
-                    st.error(f"Kamera '{cam_source_label}' belum dapat dibuka.")
-
-        cfg = roi_cfg
-        corners = cfg.get("outer_corners", DEFAULT_OUTER_CORNERS)
-        if not has_res_profile and cfg.get("calibrated") and cfg.get("frame_size"):
-            corners = convert_corners_between_aspects(
-                corners, cfg["frame_size"], (cam_width, cam_height)
-            )
-        layout = cfg.get("board_layout", DEFAULT_BOARD_LAYOUT)
-
-        def _clamp_val(val: float, lo: float, hi: float) -> float:
-            return float(max(lo, min(hi, float(val))))
-
-        c1, c2 = st.columns(2)
-        with c1:
-            st.markdown("**4 Sudut Kotak Luar (-0.5 – 1.5)**")
-            tl_x = st.slider("Kiri-Atas X", -0.5, 1.5, _clamp_val(corners[0][0], -0.5, 1.5), 0.005)
-            tl_y = st.slider("Kiri-Atas Y", -0.5, 1.5, _clamp_val(corners[0][1], -0.5, 1.5), 0.005)
-            tr_x = st.slider("Kanan-Atas X", -0.5, 1.5, _clamp_val(corners[1][0], -0.5, 1.5), 0.005)
-            tr_y = st.slider("Kanan-Atas Y", -0.5, 1.5, _clamp_val(corners[1][1], -0.5, 1.5), 0.005)
-            br_x = st.slider("Kanan-Bawah X", -0.5, 1.5, _clamp_val(corners[2][0], -0.5, 1.5), 0.005)
-            br_y = st.slider("Kanan-Bawah Y", -0.5, 1.5, _clamp_val(corners[2][1], -0.5, 1.5), 0.005)
-            bl_x = st.slider("Kiri-Bawah X", -0.5, 1.5, _clamp_val(corners[3][0], -0.5, 1.5), 0.005)
-            bl_y = st.slider("Kiri-Bawah Y", -0.5, 1.5, _clamp_val(corners[3][1], -0.5, 1.5), 0.005)
-        with c2:
-            st.markdown("**Proporsi Margin Blok di Dalam Kotak Luar**")
-            left_m = st.slider("Margin Kiri", 0.0, 0.35, _clamp_val(layout["left_margin"], 0.0, 0.35), 0.01)
-            right_m = st.slider("Margin Kanan", 0.0, 0.45, _clamp_val(layout["right_margin"], 0.0, 0.45), 0.01)
-            top_m = st.slider("Margin Atas", 0.0, 0.35, _clamp_val(layout["top_margin"], 0.0, 0.35), 0.01)
-            bottom_m = st.slider("Margin Bawah", 0.0, 0.35, _clamp_val(layout["bottom_margin"], 0.0, 0.35), 0.01)
-            gap_x = st.slider("Lebar Gang Tengah Vertikal", 0.02, 0.30, _clamp_val(layout["gap_x"], 0.02, 0.30), 0.01)
-            gap_y = st.slider("Lebar Gang Tengah Horizontal", 0.02, 0.30, _clamp_val(layout["gap_y"], 0.02, 0.30), 0.01)
-
-        preview_corners = [[tl_x, tl_y], [tr_x, tr_y], [br_x, br_y], [bl_x, bl_y]]
-        preview_layout = {
-            "left_margin": left_m,
-            "right_margin": right_m,
-            "top_margin": top_m,
-            "bottom_margin": bottom_m,
-            "gap_x": gap_x,
-            "gap_y": gap_y,
-        }
-        preview_cfg = generate_rois_from_outer_corners(preview_corners, preview_layout)
-
-        if st.session_state.calib_snapshot is not None:
-            snap = st.session_state.calib_snapshot
-            sh, sw = snap.shape[:2]
-            dummy_eval = evaluate_parking_frame(None, preview_cfg, sw, sh, overlap_threshold)
-            preview_img = draw_parking_overlay(
-                snap, dummy_eval, show_monitoring_roi=True, show_overlap_ratio=False
-            )
-            st.image(
-                cv2.cvtColor(preview_img, cv2.COLOR_BGR2RGB),
-                caption="Preview Area Parkir pada Snapshot",
-                width="stretch",
-            )
-        else:
-            blank = np.zeros((360, 640, 3), dtype=np.uint8)
-            blank[:] = (22, 28, 38)
-            dummy_eval = evaluate_parking_frame(None, preview_cfg, 640, 360, overlap_threshold)
-            preview_img = draw_parking_overlay(
-                blank, dummy_eval, show_monitoring_roi=True, show_overlap_ratio=False
-            )
-            st.image(
-                cv2.cvtColor(preview_img, cv2.COLOR_BGR2RGB),
-                caption="Skema Preview Area Parkir",
-                width="stretch",
-            )
-
-        if st.button("💾 Simpan Pengaturan Area", type="primary"):
-            saved_cfg = _safe_save_roi_config(preview_cfg, frame_size=(cam_width, cam_height))
-            st.session_state.roi_config = saved_cfg
-            st.session_state.pending_auto_detect = False
-            st.success("Pengaturan area parkir berhasil disimpan.")
-            st.rerun()
 
 if st.session_state.camera_running and source_type == "opencv" and camera_index is not None:
     cap = open_camera(camera_index, cam_width, cam_height)

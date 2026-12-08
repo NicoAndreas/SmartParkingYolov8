@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -1053,8 +1054,8 @@ class ParkingTemporalSmoother:
         match_radius_px: float = 45.0,
         visual_lock: bool = True,
         confirm_hits: int = 2,
-        lock_sim_threshold: float = 0.60,
-        confirm_window: int = 5,
+        lock_sim_threshold: float = 0.45,
+        confirm_window: int = 10,
     ) -> None:
         self.hold_frames = max(1, int(hold_frames))
         self.match_radius_px = float(match_radius_px)
@@ -1078,6 +1079,7 @@ class ParkingTemporalSmoother:
         }
         self._slot_last_det: dict[str, dict[str, Any] | None] = {name: None for name in SLOT_NAMES}
         self._car_tracks: list[dict[str, Any]] = []
+        self._outside_area_tracks: list[dict[str, Any]] = []
 
     def _unlock_slot(self, name: str) -> None:
         self._slot_occ[name] = False
@@ -1087,6 +1089,122 @@ class ParkingTemporalSmoother:
         self._slot_locked_patch[name] = None
         self._slot_locked_bbox[name] = None
         self._slot_last_det[name] = None
+
+    def _update_free_tracks(
+        self,
+        prev_tracks: list[dict[str, Any]],
+        current_dets: list[dict[str, Any]],
+        replacement_dets: list[dict[str, Any]],
+        gray_frame: np.ndarray | None,
+        radius: float,
+        unlock_frames: int,
+        search_pad: int,
+        retire_predicate: Callable[[dict[str, Any]], bool] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Melacak deteksi bebas (luar slot/luar area) via jarak pusat & kunci visual."""
+        used_indices: set[int] = set()
+        next_tracks: list[dict[str, Any]] = []
+
+        for det in current_dets:
+            cx, cy = det["center"]
+            best_idx = -1
+            best_dist = radius
+            for idx, trk in enumerate(prev_tracks):
+                if idx in used_indices:
+                    continue
+                tx, ty = trk["det"]["center"]
+                dist = float(np.hypot(cx - tx, cy - ty))
+                if dist <= best_dist:
+                    best_dist = dist
+                    best_idx = idx
+
+            prev_hits = 0
+            if best_idx >= 0:
+                used_indices.add(best_idx)
+                prev_hits = int(prev_tracks[best_idx].get("hits", 1))
+
+            hits = min(self.confirm_hits + 5, prev_hits + 1)
+            locked = False
+            patch: np.ndarray | None = None
+            crop_bbox: tuple[int, int, int, int] | None = None
+            if (
+                self.visual_lock
+                and gray_frame is not None
+                and hits >= self.confirm_hits
+            ):
+                patch, crop_bbox = _extract_car_patch(gray_frame, det["bbox"])
+                locked = patch is not None
+
+            next_tracks.append(
+                {
+                    "det": dict(det),
+                    "miss": 0,
+                    "hits": hits,
+                    "locked": locked,
+                    "patch": patch,
+                    "crop_bbox": crop_bbox,
+                }
+            )
+
+        for idx, trk in enumerate(prev_tracks):
+            if idx in used_indices:
+                continue
+            prev_det = dict(trk["det"])
+            tx, ty = prev_det["center"]
+
+            replaced_nearby = any(
+                _bbox_iou(prev_det["bbox"], d["bbox"]) >= 0.25
+                or float(np.hypot(tx - d["center"][0], ty - d["center"][1])) < radius * 0.65
+                for d in replacement_dets
+            )
+            if replaced_nearby:
+                continue
+
+            if retire_predicate is not None and retire_predicate(prev_det):
+                continue
+
+            vis_hold = False
+            if (
+                self.visual_lock
+                and trk.get("locked")
+                and gray_frame is not None
+                and trk.get("patch") is not None
+                and trk.get("crop_bbox") is not None
+            ):
+                sim = _measure_car_patch_similarity(
+                    gray_frame, trk["patch"], trk["crop_bbox"], search_pad
+                )
+                if sim >= self.lock_sim_threshold:
+                    vis_hold = True
+
+            if vis_hold:
+                prev_det["locked"] = True
+                next_tracks.append(
+                    {
+                        "det": prev_det,
+                        "miss": 0,
+                        "hits": trk.get("hits", self.confirm_hits),
+                        "locked": True,
+                        "patch": trk.get("patch"),
+                        "crop_bbox": trk.get("crop_bbox"),
+                    }
+                )
+            else:
+                next_miss = int(trk["miss"]) + 1
+                if next_miss < unlock_frames:
+                    prev_det["locked"] = bool(trk.get("locked", False))
+                    next_tracks.append(
+                        {
+                            "det": prev_det,
+                            "miss": next_miss,
+                            "hits": trk.get("hits", 1),
+                            "locked": bool(trk.get("locked", False)),
+                            "patch": trk.get("patch"),
+                            "crop_bbox": trk.get("crop_bbox"),
+                        }
+                    )
+
+        return next_tracks
 
     def update(
         self,
@@ -1100,7 +1218,7 @@ class ParkingTemporalSmoother:
                 self._slot_locked[name] = False
                 self._slot_locked_patch[name] = None
                 self._slot_locked_bbox[name] = None
-            for trk in self._car_tracks:
+            for trk in (*self._car_tracks, *self._outside_area_tracks):
                 trk["locked"] = False
                 trk["patch"] = None
                 trk["crop_bbox"] = None
@@ -1205,8 +1323,8 @@ class ParkingTemporalSmoother:
                 "locked": bool(self._slot_locked[name]),
             }
 
-        # 2. Cegah mobil yang pusatnya berada di dalam slot berstatus occupied tercatat sebagai luar-slot
-        raw_dets: list[dict[str, Any]] = []
+        # 2. Promosikan deteksi berpusat di dalam slot occupied, lalu dedup per-slot (cegah kotak ganda Full+Zoom)
+        promoted_dets: list[dict[str, Any]] = []
         for det in raw_eval["detections"]:
             det_copy = dict(det)
             det_copy["locked"] = False
@@ -1219,205 +1337,131 @@ class ParkingTemporalSmoother:
                             det_copy["matched_slots"] = [name]
                             det_copy["category"] = "in_slot"
                             break
-            raw_dets.append(det_copy)
+            promoted_dets.append(det_copy)
 
-        # 3. Pelacakan jarak pusat + kunci visual untuk kendaraan slot & luar-slot
-        radius = self.match_radius_px * max(0.5, frame_width / 640.0)
-        used_track_indices: set[int] = set()
+        raw_in_slot_all = sorted(
+            [d for d in promoted_dets if d["category"] == "in_slot"],
+            key=lambda d: (float(d["conf"]), float(d["best_overlap"])),
+            reverse=True,
+        )
+        raw_in_slot: list[dict[str, Any]] = []
+        claimed_slots: set[str] = set()
+        for det in raw_in_slot_all:
+            unclaimed = [s for s in det.get("matched_slots", []) if s not in claimed_slots]
+            if not unclaimed:
+                continue
+            det_clean = dict(det)
+            det_clean["matched_slots"] = unclaimed
+            raw_in_slot.append(det_clean)
+            claimed_slots.update(unclaimed)
+
+        raw_outside = [d for d in promoted_dets if d["category"] == "outside_slot"]
+        raw_outside_area = [d for d in promoted_dets if d["category"] == "outside_area"]
+        raw_dets = raw_in_slot + raw_outside
+
+        # 3a. Kotak dalam slot terikat langsung ke status 16 slot (bebas saling tabrak radius antar-slot)
         updated_tracks: list[dict[str, Any]] = []
-
-        for det in raw_dets:
-            cx, cy = det["center"]
-            best_idx = -1
-            best_dist = radius
-            for idx, trk in enumerate(self._car_tracks):
-                if idx in used_track_indices:
-                    continue
-                tx, ty = trk["det"]["center"]
-                dist = float(np.hypot(cx - tx, cy - ty))
-                if dist <= best_dist:
-                    best_dist = dist
-                    best_idx = idx
-
-            prev_hits = 0
-            if best_idx >= 0:
-                used_track_indices.add(best_idx)
-                prev_trk = self._car_tracks[best_idx]
-                if prev_trk["det"]["category"] == det["category"]:
-                    prev_hits = int(prev_trk.get("hits", 1))
-
-            hits = min(self.confirm_hits + 5, prev_hits + 1)
-            locked = False
-            patch: np.ndarray | None = None
-            crop_bbox: tuple[int, int, int, int] | None = None
-            if (
-                self.visual_lock
-                and gray_frame is not None
-                and hits >= self.confirm_hits
-                and det["category"] in ("in_slot", "outside_slot")
-            ):
-                patch, crop_bbox = _extract_car_patch(gray_frame, det["bbox"])
-                locked = patch is not None
-
+        covered_slots: set[str] = set()
+        for det in raw_in_slot:
+            matched = [s for s in det.get("matched_slots", []) if smoothed_slots[s]["status"] == "occupied"]
+            if not matched:
+                matched = list(det.get("matched_slots", []))
+            det_slot = dict(det)
+            det_slot["matched_slots"] = matched
+            covered_slots.update(matched)
             updated_tracks.append(
                 {
-                    "det": dict(det),
+                    "det": det_slot,
                     "miss": 0,
-                    "hits": hits,
-                    "locked": locked,
-                    "patch": patch,
-                    "crop_bbox": crop_bbox,
+                    "hits": self.confirm_hits,
+                    "locked": any(self._slot_locked[s] for s in matched),
+                    "patch": None,
+                    "crop_bbox": None,
                 }
             )
 
-        for idx, trk in enumerate(self._car_tracks):
-            if idx in used_track_indices:
-                continue
-            prev_det = dict(trk["det"])
-            cat = prev_det["category"]
-            if cat == "outside_area":
-                continue
-
-            # Hindari duplikasi jika mobil pindah sedikit lebih jauh dari match_radius atau masuk slot
-            tx, ty = prev_det["center"]
-            replaced_nearby = any(
-                _bbox_iou(prev_det["bbox"], d["bbox"]) >= 0.25
-                or float(np.hypot(tx - d["center"][0], ty - d["center"][1])) < radius * 0.65
-                for d in raw_dets
-            )
-            if replaced_nearby:
-                continue
-
-            if cat == "in_slot":
-                still_occ = any(
-                    smoothed_slots[s]["status"] == "occupied"
-                    for s in prev_det["matched_slots"]
-                )
-                if not still_occ:
-                    continue
-                slot_locked = (
-                    self.visual_lock
-                    and gray_frame is not None
-                    and any(self._slot_locked[s] for s in prev_det["matched_slots"])
-                )
-                if slot_locked:
-                    prev_det["locked"] = True
-                    updated_tracks.append(
-                        {
-                            "det": prev_det,
-                            "miss": 0,
-                            "hits": trk.get("hits", self.confirm_hits),
-                            "locked": True,
-                            "patch": trk.get("patch"),
-                            "crop_bbox": trk.get("crop_bbox"),
-                        }
-                    )
-                    continue
-
-                next_miss = int(trk["miss"]) + 1
-                trk_hold = (
-                    max(unlock_frames, self.confirm_window)
-                    if (self.visual_lock and int(trk.get("hits", 1)) < self.confirm_hits)
-                    else unlock_frames
-                )
-                if next_miss >= trk_hold:
-                    continue
-                prev_det["locked"] = False
-                updated_tracks.append(
-                    {
-                        "det": prev_det,
-                        "miss": next_miss,
-                        "hits": trk.get("hits", 1),
-                        "locked": False,
-                        "patch": trk.get("patch"),
-                        "crop_bbox": trk.get("crop_bbox"),
-                    }
-                )
-                continue
-
-            # cat == "outside_slot"
-            outside_inside_occ_slot = any(
-                smoothed_slots[name]["status"] == "occupied"
-                and cv2.pointPolygonTest(
-                    smoothed_slots[name]["polygon"], (float(tx), float(ty)), False
-                )
-                >= 0
-                for name in SLOT_NAMES
-            )
-            if outside_inside_occ_slot:
-                continue
-
-            vis_hold = False
-            if (
-                self.visual_lock
-                and trk.get("locked")
-                and gray_frame is not None
-                and trk.get("patch") is not None
-                and trk.get("crop_bbox") is not None
-            ):
-                sim = _measure_car_patch_similarity(
-                    gray_frame, trk["patch"], trk["crop_bbox"], search_pad
-                )
-                if sim >= self.lock_sim_threshold:
-                    vis_hold = True
-
-            if vis_hold:
-                prev_det["locked"] = True
-                updated_tracks.append(
-                    {
-                        "det": prev_det,
-                        "miss": 0,
-                        "hits": trk.get("hits", self.confirm_hits),
-                        "locked": True,
-                        "patch": trk.get("patch"),
-                        "crop_bbox": trk.get("crop_bbox"),
-                    }
-                )
-            else:
-                next_miss = int(trk["miss"]) + 1
-                if next_miss < unlock_frames:
-                    prev_det["locked"] = bool(trk.get("locked", False))
-                    updated_tracks.append(
-                        {
-                            "det": prev_det,
-                            "miss": next_miss,
-                            "hits": trk.get("hits", 1),
-                            "locked": bool(trk.get("locked", False)),
-                            "patch": trk.get("patch"),
-                            "crop_bbox": trk.get("crop_bbox"),
-                        }
-                    )
-
-        # Pastikan slot yang masih terkunci visual selalu memiliki box representasi
-        covered_slots = {
-            s
-            for trk in updated_tracks
-            for s in trk["det"].get("matched_slots", [])
-        }
         for name in SLOT_NAMES:
             if (
-                self.visual_lock
-                and self._slot_locked[name]
-                and smoothed_slots[name]["status"] == "occupied"
+                smoothed_slots[name]["status"] == "occupied"
                 and name not in covered_slots
                 and self._slot_last_det[name] is not None
             ):
                 restored_det = dict(self._slot_last_det[name])
-                restored_det["locked"] = True
+                orig_matched = [
+                    s
+                    for s in restored_det.get("matched_slots", [name])
+                    if smoothed_slots[s]["status"] == "occupied" and s not in covered_slots
+                ]
+                restored_det["matched_slots"] = orig_matched if orig_matched else [name]
+                restored_det["category"] = "in_slot"
+                restored_det["locked"] = bool(self._slot_locked[name])
+                covered_slots.update(restored_det["matched_slots"])
                 updated_tracks.append(
                     {
                         "det": restored_det,
                         "miss": 0,
-                        "hits": self.confirm_hits,
-                        "locked": True,
+                        "hits": self._slot_hits[name],
+                        "locked": bool(self._slot_locked[name]),
                         "patch": self._slot_locked_patch[name],
                         "crop_bbox": self._slot_locked_bbox[name],
                     }
                 )
-                covered_slots.update(restored_det.get("matched_slots", [name]))
+
+        # 3b. Pelacakan jarak pusat + kunci visual khusus kendaraan di luar slot (outside_slot)
+        prev_outside_tracks = [
+            trk for trk in self._car_tracks if trk["det"]["category"] == "outside_slot"
+        ]
+        radius = self.match_radius_px * max(0.5, frame_width / 640.0)
+        updated_tracks.extend(
+            self._update_free_tracks(
+                prev_tracks=prev_outside_tracks,
+                current_dets=raw_outside,
+                replacement_dets=raw_dets,
+                gray_frame=gray_frame,
+                radius=radius,
+                unlock_frames=unlock_frames,
+                search_pad=search_pad,
+                retire_predicate=lambda d: any(
+                    smoothed_slots[name]["status"] == "occupied"
+                    and cv2.pointPolygonTest(
+                        smoothed_slots[name]["polygon"],
+                        (float(d["center"][0]), float(d["center"][1])),
+                        False,
+                    )
+                    >= 0
+                    for name in SLOT_NAMES
+                ),
+            )
+        )
+
+        # 3c. Pelacakan anti-kedip + kunci visual terpisah untuk kendaraan di luar area (outside_area)
+        monitoring_poly = raw_eval.get("monitoring_poly")
+        self._outside_area_tracks = self._update_free_tracks(
+            prev_tracks=self._outside_area_tracks,
+            current_dets=raw_outside_area,
+            replacement_dets=promoted_dets,
+            gray_frame=gray_frame,
+            radius=radius,
+            unlock_frames=unlock_frames,
+            search_pad=search_pad,
+            retire_predicate=(
+                (
+                    lambda d: cv2.pointPolygonTest(
+                        monitoring_poly,
+                        (float(d["center"][0]), float(d["center"][1])),
+                        False,
+                    )
+                    >= 0
+                )
+                if monitoring_poly is not None
+                else None
+            ),
+        )
 
         self._car_tracks = updated_tracks
-        active_dets = [trk["det"] for trk in self._car_tracks]
+        active_dets = [trk["det"] for trk in self._car_tracks] + [
+            trk["det"] for trk in self._outside_area_tracks
+        ]
 
         occupied_count = sum(
             1 for item in smoothed_slots.values() if item["status"] == "occupied"
@@ -1426,7 +1470,7 @@ class ParkingTemporalSmoother:
         empty_count = total_slots - occupied_count
         occupancy_rate = (occupied_count / total_slots) * 100.0 if total_slots else 0.0
         outside_cars = sum(1 for d in active_dets if d["category"] == "outside_slot")
-        in_slot_cars = sum(1 for d in active_dets if d["category"] == "in_slot")
+        in_slot_cars = occupied_count
 
         return {
             "slot_statuses": smoothed_slots,

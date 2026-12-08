@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 from pathlib import Path
 
 import cv2
@@ -83,13 +84,13 @@ def _draw_calibration_preview(
         )
 
     # Panel instruksi di pojok kiri atas.
-    cv2.rectangle(vis, (10, 10), (min(w - 10, 760), 132), (18, 22, 30), -1)
+    cv2.rectangle(vis, (10, 10), (min(w - 10, 790), 132), (18, 22, 30), -1)
     mode_title = MODE_LABELS[active_mode][0]
     freeze_txt = "FROZEN" if frozen else "LIVE"
     lines = [
         f"Mode: {mode_title} | Klik: {len(pending_points)}/4 | Frame: {freeze_txt}",
-        "A: Auto-Deteksi Kotak Luar | 0: Klik 4 Sudut Luar | 1-4: Fine-tune Blok",
-        "F: Freeze/Live | R: Ulang Klik | S / Enter: Simpan & Tutup | Q / Esc: Batal",
+        "A: Auto-Deteksi | 0: Klik 4 Sudut Luar | 1-4: Klik Ulang Blok",
+        "F: Freeze | Klik Kanan/R: Ulang Titik | S/Enter: SIMPAN | Q/Esc: Batal",
         status_note,
     ]
     for i, text in enumerate(lines):
@@ -107,8 +108,39 @@ def _draw_calibration_preview(
     return vis
 
 
+def _open_calibration_camera(
+    camera_index: int, width: int, height: int
+) -> tuple[cv2.VideoCapture | None, np.ndarray | None]:
+    """Membuka kamera kalibrasi dengan fallback backend + frame warm-up."""
+    backends = (
+        [cv2.CAP_DSHOW, cv2.CAP_ANY]
+        if sys.platform.startswith("win")
+        else [cv2.CAP_ANY]
+    )
+    for attempt in range(2):
+        for backend in backends:
+            cap = cv2.VideoCapture(int(camera_index), backend)
+            if not cap.isOpened():
+                cap.release()
+                continue
+            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(width))
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
+            cap.set(cv2.CAP_PROP_FPS, 30)
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            for _ in range(15):
+                ret, frame = cap.read()
+                if ret and frame is not None and frame.size > 0:
+                    return cap, frame
+                time.sleep(0.03)
+            cap.release()
+        if attempt == 0:
+            time.sleep(0.35)
+    return None, None
+
+
 def run_calibration(
-    camera_index: int = 0,
+    camera_index: int = 1,
     image_path: str | None = None,
     width: int = 1280,
     height: int = 720,
@@ -123,59 +155,76 @@ def run_calibration(
     status_note = "Siap kalibrasi: klik 4 sudut kotak batas luar area parkir."
 
     cap = None
-    static_frame = None
+    current_frame = None
     if image_path:
         static_frame = cv2.imread(image_path)
         if static_frame is None:
             print(f"Gagal membaca gambar: {image_path}")
             return False
+        current_frame = static_frame.copy()
     else:
-        cap = cv2.VideoCapture(camera_index, cv2.CAP_DSHOW)
-        if not cap.isOpened():
-            print(f"WEB-01 (index {camera_index}) tidak berhasil dibuka!")
+        cap, current_frame = _open_calibration_camera(camera_index, width, height)
+        if cap is None or current_frame is None:
+            print(
+                f"Kamera (index {camera_index}) tidak berhasil dibuka. "
+                "Pastikan kamera tidak sedang dipakai tab browser/aplikasi lain."
+            )
             return False
-        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(width))
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
-        cap.set(cv2.CAP_PROP_FPS, 30)
-
-    current_frame = static_frame.copy() if static_frame is not None else None
-    if current_frame is None and cap is not None:
-        ret, frame = cap.read()
-        if not ret:
-            cap.release()
-            print("Gagal membaca frame awal dari webcam.")
-            return False
-        current_frame = frame
 
     def on_mouse(event: int, x: int, y: int, _flags: int, _param: object) -> None:
         nonlocal config, pending_points, status_note
-        if event != cv2.EVENT_LBUTTONDOWN or current_frame is None:
+        if current_frame is None:
             return
+        if event == cv2.EVENT_RBUTTONDOWN:
+            if pending_points:
+                pending_points.pop()
+                status_note = f"Titik terakhir dihapus ({len(pending_points)}/4). Lanjutkan klik."
+            return
+        if event != cv2.EVENT_LBUTTONDOWN:
+            return
+
         fh, fw = current_frame.shape[:2]
         nx = float(np.clip(x / max(1, fw), 0.0, 1.0))
         ny = float(np.clip(y / max(1, fh), 0.0, 1.0))
+
+        # Jika sebelumnya sudah 4/4 lalu user klik lagi, mulai ulang pilihan 4 sudut dari P1
+        if len(pending_points) >= 4:
+            pending_points = []
+
+        # Cegah double-click tak sengaja di titik yang sama persis
+        if pending_points:
+            px_prev, py_prev = pending_points[-1]
+            if float(np.hypot(nx - px_prev, ny - py_prev)) < 0.008:
+                return
+
         pending_points.append([nx, ny])
 
         if len(pending_points) == 4:
-            if active_mode == "outer":
-                config = generate_rois_from_outer_corners(
-                    pending_points, config.get("board_layout")
-                )
-                status_note = "16 slot + area pemantauan berhasil diproyeksikan! Tekan S untuk simpan."
-            else:
-                block_key = MODE_LABELS[active_mode][1]
-                assert block_key is not None
-                updated_slots = project_quad_to_4_slots(pending_points, BLOCKS[block_key])
-                config["slots"].update(updated_slots)
-                config["calibrated"] = True
-                status_note = f"Blok {block_key} diperbarui! Lanjut blok lain atau tekan S untuk simpan."
-            pending_points = []
+            try:
+                if active_mode == "outer":
+                    config = generate_rois_from_outer_corners(
+                        pending_points, config.get("board_layout")
+                    )
+                    status_note = "4/4 SELESAI! Cek garis hijau lalu tekan [S] untuk SIMPAN (atau klik lagi / R untuk ulang)."
+                else:
+                    block_key = MODE_LABELS[active_mode][1]
+                    assert block_key is not None
+                    updated_slots = project_quad_to_4_slots(pending_points, BLOCKS[block_key])
+                    config["slots"].update(updated_slots)
+                    config["calibrated"] = True
+                    status_note = f"Blok {block_key} diperbarui (4/4)! Tekan [S] untuk SIMPAN atau pilih mode lain."
+            except cv2.error:
+                pending_points = []
+                status_note = "Posisi 4 titik tidak membentuk segiempat valid — silakan klik ulang."
         else:
-            status_note = f"Titik {len(pending_points)}/4 tercatat. Lanjut klik sudut berikutnya."
+            status_note = f"Titik P{len(pending_points)}/4 tercatat. Lanjut klik sudut berikutnya."
 
     cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(WINDOW_NAME, 1280, 720)
+    try:
+        cv2.setWindowProperty(WINDOW_NAME, cv2.WND_PROP_TOPMOST, 1)
+    except cv2.error:
+        pass
     cv2.setMouseCallback(WINDOW_NAME, on_mouse)
 
     try:
@@ -194,6 +243,11 @@ def run_calibration(
             cv2.imshow(WINDOW_NAME, preview)
 
             key = cv2.waitKey(20) & 0xFF
+            try:
+                if cv2.getWindowProperty(WINDOW_NAME, cv2.WND_PROP_VISIBLE) < 1:
+                    break
+            except cv2.error:
+                pass
             if key in (ord("q"), ord("Q"), 27):  # Q atau Esc
                 break
             if key in (ord("s"), ord("S"), 13):  # S atau Enter
@@ -248,6 +302,8 @@ def run_calibration(
             cap.release()
         cv2.destroyAllWindows()
 
+    if not saved:
+        print("Kalibrasi dibatalkan (perubahan tidak disimpan).")
     return saved
 
 
